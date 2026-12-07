@@ -12,7 +12,7 @@
  *    the configured issuer; nothing is fetched when the gateway starts.
  *  - Better Auth drives the flow (`/sign-in/social`, `/callback/oidc`) with
  *    its own state, PKCE (S256) and a nonce the ID token must echo.
- *  - The ID token is verified in full (RS256 by the issuer's JWKS, issuer,
+ *  - The ID token is verified in full (RS256 or ES256 by the issuer's JWKS, issuer,
  *    audience = client id, expiry, nonce) before its claims are used; the
  *    account is keyed by `sub`.
  *  - The email is the ID token's, else the userinfo endpoint's for the same
@@ -28,13 +28,15 @@ import {
   type OAuthProvider,
 } from "better-auth/oauth2";
 import {
+  createLocalJWKSet,
   decodeProtectedHeader,
   errors,
   jwtVerify,
+  type JSONWebKeySet,
+  type JWK,
   type JWTPayload,
 } from "jose";
 import { logEvent } from "@every-app/perimeter";
-import { jwksClientFor } from "../cloudflare-access/jwt";
 import type { SignInProviderConfig } from "./config";
 
 /** The claims an OIDC ID token carries that the gateway reads. */
@@ -53,6 +55,11 @@ const DISCOVERY_TTL_MS = 60 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 5000;
 /** Leeway on `exp`, `nbf` and `iat` for clocks a little apart. */
 const CLOCK_TOLERANCE_SECONDS = 60;
+const SIGNING_ALGORITHMS = ["RS256", "ES256"] as const;
+type OidcSigningAlgorithm = (typeof SIGNING_ALGORITHMS)[number];
+const JWKS_TTL_MS = 10 * 60 * 1000;
+const JWKS_FETCH_TIMEOUT_MS = 5000;
+const UNKNOWN_KID_REFETCH_MS = 30 * 1000;
 
 interface Discovery {
   issuer: string;
@@ -60,16 +67,87 @@ interface Discovery {
   tokenEndpoint: string;
   jwksUri: string;
   userinfoEndpoint: string | null;
+  signingAlgorithms: string[];
 }
 
 const discoveries = new Map<
   string,
   { document: Discovery; fetchedAt: number }
 >();
+const jwks = new Map<string, { keys: JSONWebKeySet; fetchedAt: number }>();
+const unknownKidRefetchedAt = new Map<string, number>();
 
 /** Forget every cached discovery document (tests). */
 export function clearOidcDiscoveryForTests(): void {
   discoveries.clear();
+  jwks.clear();
+  unknownKidRefetchedAt.clear();
+}
+
+/** Load and cache a JWKS, failing closed when it is unavailable or malformed. */
+async function jwksFor(
+  url: string,
+  forceRefresh = false,
+): Promise<JSONWebKeySet | null> {
+  const cached = jwks.get(url);
+  if (!forceRefresh && cached && Date.now() - cached.fetchedAt < JWKS_TTL_MS) {
+    return cached.keys;
+  }
+  try {
+    const response = await fetch(url, {
+      headers: { accept: "application/json" },
+      redirect: "manual",
+      signal: AbortSignal.timeout(JWKS_FETCH_TIMEOUT_MS),
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const body = (await response.json()) as { keys?: unknown };
+    if (!Array.isArray(body.keys)) throw new Error("not a JWKS document");
+    const keys: JSONWebKeySet = {
+      keys: body.keys.filter(
+        (key): key is JWK => typeof key === "object" && key !== null,
+      ),
+    };
+    jwks.set(url, { keys, fetchedAt: Date.now() });
+    return keys;
+  } catch {
+    if (!cached || Date.now() - cached.fetchedAt >= JWKS_TTL_MS)
+      jwks.delete(url);
+    return null;
+  }
+}
+
+/** Select one public key whose id, algorithm, key type and curve match. */
+function matchingSigningKey(
+  keys: JSONWebKeySet,
+  kid: string,
+  alg: OidcSigningAlgorithm,
+): JWK | null {
+  const matches = keys.keys.filter((key) => {
+    const candidate = key as JWK & { key_ops?: string[] };
+    if (
+      candidate.kid !== kid ||
+      (candidate.alg !== undefined && candidate.alg !== alg) ||
+      (candidate.use !== undefined && candidate.use !== "sig") ||
+      (candidate.key_ops !== undefined &&
+        (!Array.isArray(candidate.key_ops) ||
+          !candidate.key_ops.every(
+            (operation) => typeof operation === "string",
+          ) ||
+          !candidate.key_ops.includes("verify"))) ||
+      "d" in candidate
+    ) {
+      return false;
+    }
+    return alg === "RS256"
+      ? candidate.kty === "RSA" &&
+          typeof candidate.n === "string" &&
+          typeof candidate.e === "string"
+      : candidate.kty === "EC" &&
+          candidate.crv === "P-256" &&
+          typeof candidate.x === "string" &&
+          typeof candidate.y === "string";
+  });
+  return matches.length === 1 ? matches[0]! : null;
 }
 
 function httpsUrl(value: unknown, issuer: string): string | null {
@@ -130,6 +208,13 @@ async function discover(issuer: string): Promise<Discovery> {
       tokenEndpoint,
       jwksUri,
       userinfoEndpoint: httpsUrl(body.userinfo_endpoint, issuer),
+      signingAlgorithms: Array.isArray(
+        body.id_token_signing_alg_values_supported,
+      )
+        ? body.id_token_signing_alg_values_supported.filter(
+            (value): value is string => typeof value === "string",
+          )
+        : ["RS256"],
     };
   } catch (error) {
     logEvent(
@@ -166,28 +251,52 @@ async function verifyIdToken(
   } catch {
     return null;
   }
-  if (header.alg !== "RS256" || typeof header.kid !== "string" || !header.kid) {
+  if (
+    (header.alg !== "RS256" && header.alg !== "ES256") ||
+    typeof header.kid !== "string" ||
+    !header.kid ||
+    !discovery.signingAlgorithms.includes(header.alg)
+  ) {
     return null;
   }
-  const keys = await jwksClientFor(discovery.jwksUri).keysFor(header.kid);
-  if (!keys) return null;
+  let keySet = await jwksFor(discovery.jwksUri);
+  let key = keySet && matchingSigningKey(keySet, header.kid, header.alg);
+  if (!key) {
+    const now = Date.now();
+    const lastRefetch = unknownKidRefetchedAt.get(discovery.jwksUri) ?? 0;
+    if (now - lastRefetch >= UNKNOWN_KID_REFETCH_MS) {
+      unknownKidRefetchedAt.set(discovery.jwksUri, now);
+      keySet = await jwksFor(discovery.jwksUri, true);
+      key = keySet && matchingSigningKey(keySet, header.kid, header.alg);
+    }
+  }
+  if (!key) return null;
+  const keys = createLocalJWKSet({ keys: [key] });
   let payload: JWTPayload;
   try {
     ({ payload } = await jwtVerify(token, keys, {
-      algorithms: ["RS256"],
+      algorithms: [header.alg],
       issuer: discovery.issuer,
       audience: clientId,
-      requiredClaims: ["exp", "sub"],
+      requiredClaims: ["exp", "iat", "sub"],
       clockTolerance: CLOCK_TOLERANCE_SECONDS,
     }));
   } catch (error) {
     if (!(error instanceof errors.JOSEError)) throw error;
     return null;
   }
+  if (
+    (Array.isArray(payload.aud) &&
+      payload.aud.length > 1 &&
+      payload.azp !== clientId) ||
+    (payload.azp !== undefined && payload.azp !== clientId)
+  ) {
+    return null;
+  }
   if (typeof payload.sub !== "string" || !payload.sub) return null;
   // The nonce the sign-in started with must come back in the token (OIDC
   // Core 3.1.3.7): a token minted for another request is refused.
-  if (nonce !== undefined && payload.nonce !== nonce) return null;
+  if (!nonce || payload.nonce !== nonce) return null;
   return payload as OidcProfile;
 }
 

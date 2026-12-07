@@ -65,13 +65,16 @@ export const MOCK_SIGN_IN_ENV = {
 
 type SigningKey = { privateKey: CryptoKey; jwk: JWK };
 
-async function signingKey(kid: string): Promise<SigningKey> {
-  const { privateKey, publicKey } = await generateKeyPair("RS256", {
+async function signingKey(
+  kid: string,
+  alg: "RS256" | "ES256" = "RS256",
+): Promise<SigningKey> {
+  const { privateKey, publicKey } = await generateKeyPair(alg, {
     extractable: true,
   });
   return {
     privateKey,
-    jwk: { ...(await exportJWK(publicKey)), kid, alg: "RS256", use: "sig" },
+    jwk: { ...(await exportJWK(publicKey)), kid, alg, use: "sig" },
   };
 }
 
@@ -108,7 +111,10 @@ interface PendingCode {
 type MockProviderId = "oidc" | "google" | "github" | "cloudflare";
 
 export async function createMockSignInProviders() {
-  const oidcKey = await signingKey("oidc-key-1");
+  const oidcKeys = {
+    RS256: await signingKey("oidc-key-rs256", "RS256"),
+    ES256: await signingKey("oidc-key-es256", "ES256"),
+  };
   const googleKey = await signingKey("google-key-1");
   const codes = new Map<string, PendingCode>();
   const accessTokens = new Map<string, MockSignInIdentity>();
@@ -120,6 +126,9 @@ export async function createMockSignInProviders() {
     discoveryIssuer: OIDC_ISSUER,
     /** Sign Google's ID token with the OIDC key (an unknown key to Google). */
     googleWrongKey: false,
+    oidcAlgorithm: "RS256" as "RS256" | "ES256",
+    oidcJwksOverride: undefined as JWK[] | undefined,
+    oidcNonceOmitted: false,
   };
 
   function sign(
@@ -136,7 +145,10 @@ export async function createMockSignInProviders() {
       exp: issuedAt + 600,
       ...claims,
     })
-      .setProtectedHeader({ alg: "RS256", kid: key.jwk.kid! })
+      .setProtectedHeader({
+        alg: key.jwk.alg as "RS256" | "ES256",
+        kid: key.jwk.kid!,
+      })
       .sign(key.privateKey);
   }
 
@@ -250,7 +262,9 @@ export async function createMockSignInProviders() {
             email: identity.email,
             email_verified: identity.emailVerified ?? true,
           }),
-      ...(pending.nonce ? { nonce: pending.nonce } : {}),
+      ...(pending.nonce && !state.oidcNonceOmitted
+        ? { nonce: pending.nonce }
+        : {}),
       ...identity.claims,
     };
     return sign(key, claims, issuer, audience);
@@ -309,10 +323,15 @@ export async function createMockSignInProviders() {
     }
     const idToken =
       provider === "oidc"
-        ? await idTokenFor(pending, oidcKey, OIDC_ISSUER, OIDC_CLIENT_ID)
+        ? await idTokenFor(
+            pending,
+            oidcKeys[state.oidcAlgorithm],
+            OIDC_ISSUER,
+            OIDC_CLIENT_ID,
+          )
         : await idTokenFor(
             pending,
-            state.googleWrongKey ? oidcKey : googleKey,
+            state.googleWrongKey ? oidcKeys.RS256 : googleKey,
             GOOGLE_ISSUER,
             GOOGLE_CLIENT_ID,
           );
@@ -344,13 +363,15 @@ export async function createMockSignInProviders() {
         token_endpoint: `${OIDC_ISSUER}/token`,
         jwks_uri: `${OIDC_ISSUER}/jwks`,
         userinfo_endpoint: `${OIDC_ISSUER}/userinfo`,
-        id_token_signing_alg_values_supported: ["RS256"],
+        id_token_signing_alg_values_supported: ["RS256", "ES256"],
       });
     }
     if (path === `${OIDC_ISSUER}/jwks`) {
       calls.jwks += 1;
       if (state.jwksDown) return json({ error: "unavailable" }, 503);
-      return json({ keys: [oidcKey.jwk] });
+      return json({
+        keys: state.oidcJwksOverride ?? [oidcKeys[state.oidcAlgorithm].jwk],
+      });
     }
     if (path === `${OIDC_ISSUER}/token` && request.method === "POST") {
       return token("oidc", request);
@@ -442,6 +463,8 @@ export async function createMockSignInProviders() {
     authorize,
     calls,
     state,
+    oidcJwk: (alg: "RS256" | "ES256" = state.oidcAlgorithm) =>
+      ({ ...oidcKeys[alg].jwk }) as JWK,
   };
 }
 

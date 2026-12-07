@@ -40,6 +40,7 @@ vi.mock("better-auth/tanstack-start", () => ({
 
 import { createHash } from "node:crypto";
 import { and, eq } from "drizzle-orm";
+import type { JWK } from "jose";
 import { createAuth } from "@/auth";
 import {
   accounts,
@@ -435,6 +436,51 @@ describe("Continue with SSO (a generic OIDC issuer)", () => {
     expect(mock.calls.jwks).toBe(1);
   });
 
+  it("verifies a P-256 ES256 ID token against the issuer's matching public key", async () => {
+    const owner = await claimGateway();
+    const invitation = await inviteAs(owner, "es256@acme.com", "member");
+    mock.state.oidcAlgorithm = "ES256";
+
+    const browser = new Browser();
+    const response = await signIn(browser, "oidc", { email: "es256@acme.com" });
+    expect(response.headers.get("location")).toBe("/");
+    expect((await userByEmail("es256@acme.com"))?.emailVerified).toBe(true);
+    const [used] = await db
+      .select()
+      .from(invitations)
+      .where(eq(invitations.id, invitation.invitationId));
+    expect(used?.status).toBe("accepted");
+    await expect(sessionOf(browser)).resolves.toMatchObject({
+      user: { email: "es256@acme.com" },
+    });
+  });
+
+  it.each([
+    ["curve", { crv: "P-384" }],
+    ["algorithm", { alg: "RS256" }],
+    ["key id", { kid: "another-key" }],
+    ["key use", { use: "enc" }],
+    ["key operations", { key_ops: ["sign"] }],
+  ] as const)(
+    "refuses an ES256 key with a mismatched %s",
+    async (_field, change) => {
+      const owner = await claimGateway();
+      await inviteAs(owner, "es256@acme.com");
+      mock.state.oidcAlgorithm = "ES256";
+      mock.state.oidcJwksOverride = [
+        { ...mock.oidcJwk("ES256"), ...change } as JWK,
+      ];
+
+      const browser = new Browser();
+      const response = await signIn(browser, "oidc", {
+        email: "es256@acme.com",
+      });
+      expect(errorOf(response)).toBe("unable_to_get_user_info");
+      expect(await userByEmail("es256@acme.com")).toBeUndefined();
+      await expect(sessionOf(browser)).resolves.toBeNull();
+    },
+  );
+
   it("refuses a stranger and creates nothing for them", async () => {
     await claimGateway();
     const browser = new Browser();
@@ -616,12 +662,42 @@ describe("Continue with SSO (a generic OIDC issuer)", () => {
       await expect(sessionOf(browser)).resolves.toBeNull();
     });
 
+    it("refuses an ID token with no nonce", async () => {
+      const owner = await claimGateway();
+      await seedVerifiedMember(owner.organizationId, "pat@acme.com");
+      mock.state.oidcNonceOmitted = true;
+      const browser = new Browser();
+      const response = await signIn(browser, "oidc", { email: "pat@acme.com" });
+      expect(errorOf(response)).toBe("unable_to_get_user_info");
+      await expect(sessionOf(browser)).resolves.toBeNull();
+    });
+
     it("must be for this client", async () => {
       const owner = await claimGateway();
       await seedVerifiedMember(owner.organizationId, "pat@acme.com");
       const response = await signIn(new Browser(), "oidc", {
         email: "pat@acme.com",
         claims: { aud: "another-client" },
+      });
+      expect(errorOf(response)).toBe("unable_to_get_user_info");
+    });
+
+    it("refuses a multi-audience ID token without this client as azp", async () => {
+      const owner = await claimGateway();
+      await seedVerifiedMember(owner.organizationId, "pat@acme.com");
+      const response = await signIn(new Browser(), "oidc", {
+        email: "pat@acme.com",
+        claims: { aud: ["acme-gateway", "another-client"] },
+      });
+      expect(errorOf(response)).toBe("unable_to_get_user_info");
+    });
+
+    it("refuses an ID token whose azp names another client", async () => {
+      const owner = await claimGateway();
+      await seedVerifiedMember(owner.organizationId, "pat@acme.com");
+      const response = await signIn(new Browser(), "oidc", {
+        email: "pat@acme.com",
+        claims: { azp: "another-client" },
       });
       expect(errorOf(response)).toBe("unable_to_get_user_info");
     });
