@@ -24,6 +24,9 @@ Do not install OpenScribe, OpenMail, or other sample apps.
 - EveryApp CLI `0.4.3` (run as `pnpm everyapp` from this checkout)
 - Gateway source tag `gateway-v0.4.3`, upstream commit
   `726a0d6728669768d6af8d135e34c78d9825c883`
+- Tested customization branch `gds-pilot/es256-oidc` in
+  `https://github.com/rancherdx/every-app-gds-pilot`, current commit
+  `186d4526ab69b7eb998c22a84be044edbc68411d`
 - App releases: OpenSEO `v0.1.34`; OpenCRM
   `v0.1.0-20261117-e4f7c49`; OpenAnalytics
   `v0.7.1-20261113-976a93e`
