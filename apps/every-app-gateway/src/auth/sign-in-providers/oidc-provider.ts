@@ -297,6 +297,12 @@ async function verifyIdToken(
   // The nonce the sign-in started with must come back in the token (OIDC
   // Core 3.1.3.7): a token minted for another request is refused.
   if (!nonce || payload.nonce !== nonce) return null;
+  // Keep the controlled-sign-in handoff auditable without ever logging the
+  // token or its claims. Algorithm and key id are public verification metadata.
+  logEvent("signin.oidc.id_token_verified", {
+    alg: header.alg,
+    kid: header.kid,
+  });
   return payload as OidcProfile;
 }
 

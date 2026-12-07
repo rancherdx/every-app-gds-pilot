@@ -440,10 +440,26 @@ describe("Continue with SSO (a generic OIDC issuer)", () => {
     const owner = await claimGateway();
     const invitation = await inviteAs(owner, "es256@acme.com", "member");
     mock.state.oidcAlgorithm = "ES256";
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
 
     const browser = new Browser();
     const response = await signIn(browser, "oidc", { email: "es256@acme.com" });
     expect(response.headers.get("location")).toBe("/");
+    const verificationEvent = log.mock.calls
+      .map(([line]) => {
+        try {
+          return JSON.parse(String(line)) as Record<string, unknown>;
+        } catch {
+          return null;
+        }
+      })
+      .find((event) => event?.evt === "signin.oidc.id_token_verified");
+    expect(verificationEvent).toEqual({
+      evt: "signin.oidc.id_token_verified",
+      alg: "ES256",
+      kid: "oidc-key-es256",
+    });
+    log.mockRestore();
     expect((await userByEmail("es256@acme.com"))?.emailVerified).toBe(true);
     const [used] = await db
       .select()

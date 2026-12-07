@@ -38,14 +38,19 @@ corresponding GitHub release page URLs rather than a moving `latest` alias.
 - Callback to register: `https://ops.gdspuppies.com/api/auth/callback/oidc`
 - Scopes: `openid email profile`; authorization code with PKCE (S256)
 - Button label: `Continue with GDS Puppies`
-- Register a new confidential OAuth client for this Gateway only. Put its
-  secret in a protected shell environment variable and pass the variable name
-  to `pnpm everyapp signin add oidc --client-secret-from-env`; do not write the
-  secret to this checkout or shell history.
+- A dedicated confidential client was registered for this Gateway only:
+  `f1aca781-f005-4243-ad88-dad9f9dbc84c`, exact callback above,
+  `client_secret_basic`. Its secret is in LocalVault as
+  `EVERYAPP_GDS_OIDC_CLIENT_SECRET`. Keep it out of the checkout and shell
+  history; when configuring the Gateway, pass an ephemeral environment
+  variable name to `pnpm everyapp signin add oidc --client-secret-from-env`.
 - Gateway membership remains invite-only and verified-email gated.
 - GDS publishes ES256 with an EC P-256 JWK. The upstream Gateway supports
   RS256 only, so the patch accepts RS256 or ES256 only when the issuer's
   discovery document advertises it and a single matching public key is found.
+- After a successful ID-token signature and claim verification, the Gateway
+  records only the public `alg` and `kid` in the structured log event
+  `signin.oidc.id_token_verified`; no token or claims are logged.
 
 ## App setup limits
 
@@ -88,9 +93,8 @@ routes, and no matching Gateway was found. R2 is available in the account.
 Cloudflare billing status could not be read with the connected API permissions;
 Workers Paid must be confirmed in the dashboard before setup. No DNS or Worker
 write has been made. No paid OpenSEO provider call has been made. The dedicated
-GDS OAuth client is not registered yet: the LocalVault production service key
-entry is malformed, so the Auth admin endpoint rejected the request before
-creating a client. Replace the key in LocalVault; never paste it into chat.
+GDS OAuth client is registered and its secret is in LocalVault, but it has not
+yet been connected to a Gateway.
 
 After Gateway setup, rename the workspace, add the dedicated OIDC client, then
 install only the three pinned app releases. Record the deployment's actual URLs
