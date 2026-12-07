@@ -40,7 +40,7 @@ corresponding GitHub release page URLs rather than a moving `latest` alias.
 - Button label: `Continue with GDS Puppies`
 - A dedicated confidential client was registered for this Gateway only:
   `f1aca781-f005-4243-ad88-dad9f9dbc84c`, exact callback above,
-  `client_secret_basic`. Its secret is in LocalVault as
+  `client_secret_post` (the method the pinned Gateway release uses). Its secret is in LocalVault as
   `EVERYAPP_GDS_OIDC_CLIENT_SECRET`. Keep it out of the checkout and shell
   history; when configuring the Gateway, pass an ephemeral environment
   variable name to `pnpm everyapp signin add oidc --client-secret-from-env`.
