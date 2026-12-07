@@ -87,7 +87,10 @@ At preparation time, the four requested hostnames had no DNS records or Worker
 routes, and no matching Gateway was found. R2 is available in the account.
 Cloudflare billing status could not be read with the connected API permissions;
 Workers Paid must be confirmed in the dashboard before setup. No DNS or Worker
-write has been made. No paid OpenSEO provider call has been made.
+write has been made. No paid OpenSEO provider call has been made. The dedicated
+GDS OAuth client is not registered yet: the LocalVault production service key
+entry is malformed, so the Auth admin endpoint rejected the request before
+creating a client. Replace the key in LocalVault; never paste it into chat.
 
 After Gateway setup, rename the workspace, add the dedicated OIDC client, then
 install only the three pinned app releases. Record the deployment's actual URLs
